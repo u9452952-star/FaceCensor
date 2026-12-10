@@ -1,0 +1,17 @@
+# Python / Virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+
+# PyInstaller build outputs (FaceCensor.exe > 100 MB -> publish via GitHub Releases)
+build/
+dist/
+*.spec
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

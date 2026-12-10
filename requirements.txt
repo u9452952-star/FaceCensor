@@ -1,0 +1,5 @@
+opencv-python>=4.9.0
+customtkinter>=5.2.2
+Pillow>=10.0.0
+imageio-ffmpeg>=0.5.1
+pyinstaller>=6.6.0
