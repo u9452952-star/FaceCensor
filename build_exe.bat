@@ -9,5 +9,6 @@ cd /d "%~dp0"
   --add-data "models\face_detection_yunet_2023mar.onnx;models" ^
   --collect-data customtkinter ^
   --collect-binaries imageio_ffmpeg ^
+  --collect-binaries onnxruntime ^
   app.py
 pause

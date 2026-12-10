@@ -118,29 +118,64 @@ def select_video_encoder(ffmpeg_exe: str, codec: VideoCodec, use_gpu: bool = Tru
     return "libx264"
 
 
-def _encoder_args(encoder: str) -> list[str]:
-    """Return tuned FFmpeg video encoder flags for a given encoder."""
+def _estimate_video_bitrate_kbps(
+    input_path: Path, total_frames: int, fps: float
+) -> int | None:
+    """Estimate original video stream bitrate (kbps) from file size and duration."""
+    if total_frames <= 0 or fps <= 0:
+        return None
+    duration = total_frames / fps
+    if duration < 0.2:
+        return None
+    try:
+        size_bytes = input_path.stat().st_size
+    except OSError:
+        return None
+    total_kbps = int((size_bytes * 8.0) / duration / 1000.0)
+    # Subtract typical audio track overhead (~192 kbps) and clamp to sane bounds
+    video_kbps = max(500, min(120_000, total_kbps - 192))
+    return video_kbps
+
+
+def _encoder_args(encoder: str, target_bitrate_kbps: int | None = None) -> list[str]:
+    """Return tuned FFmpeg video encoder flags matching original bitrate to avoid bloat."""
     if encoder in {"h264_nvenc", "hevc_nvenc", "av1_nvenc"}:
-        args = ["-c:v", encoder, "-preset", "p2", "-cq", "20", "-pix_fmt", "yuv420p"]
+        # p4 gives significantly smaller files than p2 while still running 150+ FPS on RTX
+        args = ["-c:v", encoder, "-preset", "p4", "-rc", "vbr", "-cq", "24", "-pix_fmt", "yuv420p"]
+        if target_bitrate_kbps:
+            # HEVC/AV1 need slightly less bitrate for the same visual quality
+            factor = 0.85 if encoder in {"hevc_nvenc", "av1_nvenc"} else 1.0
+            bv = max(500, int(target_bitrate_kbps * factor))
+            maxrate = max(bv + 200, int(bv * 1.15))
+            args += ["-b:v", f"{bv}k", "-maxrate", f"{maxrate}k", "-bufsize", f"{bv * 2}k"]
+        else:
+            args += ["-b:v", "0"]
         if encoder == "hevc_nvenc":
             args += ["-tag:v", "hvc1"]
         return args
     if encoder in {"h264_amf", "hevc_amf", "av1_amf"}:
         args = ["-c:v", encoder, "-quality", "balanced", "-pix_fmt", "yuv420p"]
+        if target_bitrate_kbps:
+            args += ["-b:v", f"{target_bitrate_kbps}k", "-maxrate", f"{int(target_bitrate_kbps * 1.15)}k"]
         if encoder == "hevc_amf":
             args += ["-tag:v", "hvc1"]
         return args
     if encoder in {"h264_qsv", "hevc_qsv", "av1_qsv"}:
-        args = ["-c:v", encoder, "-preset", "medium", "-global_quality", "22", "-pix_fmt", "yuv420p"]
+        args = ["-c:v", encoder, "-preset", "medium", "-global_quality", "24", "-pix_fmt", "yuv420p"]
+        if target_bitrate_kbps:
+            args += ["-maxrate", f"{int(target_bitrate_kbps * 1.15)}k", "-bufsize", f"{target_bitrate_kbps * 2}k"]
         if encoder == "hevc_qsv":
             args += ["-tag:v", "hvc1"]
         return args
     if encoder == "libx265":
-        return ["-c:v", "libx265", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]
+        args = ["-c:v", "libx265", "-preset", "fast", "-crf", "24", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]
+        if target_bitrate_kbps:
+            args += ["-maxrate", f"{int(target_bitrate_kbps * 1.1)}k", "-bufsize", f"{target_bitrate_kbps * 2}k"]
+        return args
     if encoder == "libsvtav1":
-        return ["-c:v", "libsvtav1", "-preset", "6", "-crf", "28", "-pix_fmt", "yuv420p"]
+        return ["-c:v", "libsvtav1", "-preset", "6", "-crf", "30", "-pix_fmt", "yuv420p"]
     if encoder == "libaom-av1":
-        return ["-c:v", "libaom-av1", "-cpu-used", "6", "-crf", "30", "-b:v", "0", "-pix_fmt", "yuv420p"]
+        return ["-c:v", "libaom-av1", "-cpu-used", "6", "-crf", "32", "-b:v", "0", "-pix_fmt", "yuv420p"]
     if encoder == "libvpx-vp9":
         return [
             "-c:v",
@@ -148,7 +183,7 @@ def _encoder_args(encoder: str) -> list[str]:
             "-b:v",
             "0",
             "-crf",
-            "30",
+            "32",
             "-deadline",
             "realtime",
             "-cpu-used",
@@ -159,7 +194,10 @@ def _encoder_args(encoder: str) -> list[str]:
             "yuv420p",
         ]
     # Default: libx264
-    return ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"]
+    args = ["-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p"]
+    if target_bitrate_kbps:
+        args += ["-maxrate", f"{int(target_bitrate_kbps * 1.15)}k", "-bufsize", f"{target_bitrate_kbps * 2}k"]
+    return args
 
 
 @dataclass
@@ -294,8 +332,120 @@ class _FaceTracker:
         return [self._clamp_box(t["box"], frame_size) for t in self._tracks]
 
 
+class _DirectMLYuNet:
+    """GPU-accelerated YuNet face detector via ONNX Runtime DirectML (DirectX 12)."""
+
+    INPUT_SIZE = 640
+    STRIDES = (8, 16, 32)
+    OUT_NAMES = [
+        "cls_8",
+        "cls_16",
+        "cls_32",
+        "obj_8",
+        "obj_16",
+        "obj_32",
+        "bbox_8",
+        "bbox_16",
+        "bbox_32",
+    ]
+
+    def __init__(self, model_path: Path) -> None:
+        import onnxruntime as ort
+
+        if "DmlExecutionProvider" not in ort.get_available_providers():
+            raise RuntimeError("DmlExecutionProvider unavailable")
+
+        opts = ort.SessionOptions()
+        opts.enable_mem_pattern = False  # Recommended for DirectML stability
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+
+        self._sess = ort.InferenceSession(
+            str(model_path),
+            sess_options=opts,
+            providers=["DmlExecutionProvider"],
+        )
+        if "DmlExecutionProvider" not in self._sess.get_providers():
+            raise RuntimeError("DirectML provider did not initialize")
+
+        self._input_name = self._sess.get_inputs()[0].name
+        self._buf = np.zeros((1, 3, self.INPUT_SIZE, self.INPUT_SIZE), dtype=np.float32)
+        self._lock = threading.Lock()
+
+        # Precompute (col, row) anchor grids for strides 8, 16, 32
+        self._grids: list[tuple[int, np.ndarray, np.ndarray]] = []
+        for s in self.STRIDES:
+            g = self.INPUT_SIZE // s
+            cols, rows = np.meshgrid(np.arange(g, dtype=np.float32), np.arange(g, dtype=np.float32))
+            self._grids.append((s, cols.reshape(-1), rows.reshape(-1)))
+
+    def detect(
+        self, frame: np.ndarray, score_threshold: float, nms_threshold: float = 0.3
+    ) -> list[tuple[float, float, float, float]]:
+        h, w = frame.shape[:2]
+        if h == 0 or w == 0:
+            return []
+
+        scale = self.INPUT_SIZE / float(max(w, h))
+        dw = max(1, min(self.INPUT_SIZE, int(round(w * scale))))
+        dh = max(1, min(self.INPUT_SIZE, int(round(h * scale))))
+
+        src = frame[::2, ::2] if max(w, h) >= 3000 else frame
+        resized = cv2.resize(src, (dw, dh), interpolation=cv2.INTER_LINEAR)
+
+        with self._lock:
+            self._buf.fill(0.0)
+            # HWC BGR uint8 -> CHW float32 [0..255] placed at top-left
+            self._buf[0, 0, :dh, :dw] = resized[:, :, 0]
+            self._buf[0, 1, :dh, :dw] = resized[:, :, 1]
+            self._buf[0, 2, :dh, :dw] = resized[:, :, 2]
+            outs = self._sess.run(self.OUT_NAMES, {self._input_name: self._buf})
+
+        all_boxes: list[list[int]] = []
+        all_scores: list[float] = []
+        raw_boxes: list[tuple[float, float, float, float]] = []
+
+        inv_scale = 1.0 / scale
+        for idx, (s, cols, rows) in enumerate(self._grids):
+            cls = np.clip(outs[idx][0, :, 0], 0.0, 1.0)
+            obj = np.clip(outs[idx + 3][0, :, 0], 0.0, 1.0)
+            scores = np.sqrt(cls * obj)
+            mask = scores >= score_threshold
+            if not np.any(mask):
+                continue
+
+            sel_scores = scores[mask]
+            sel_bbox = outs[idx + 6][0, mask]
+            sel_cols = cols[mask]
+            sel_rows = rows[mask]
+
+            cx = (sel_cols + sel_bbox[:, 0]) * s
+            cy = (sel_rows + sel_bbox[:, 1]) * s
+            bw = np.exp(sel_bbox[:, 2]) * s
+            bh = np.exp(sel_bbox[:, 3]) * s
+            x1 = cx - bw * 0.5
+            y1 = cy - bh * 0.5
+
+            for i in range(len(sel_scores)):
+                rx = float(x1[i] * inv_scale)
+                ry = float(y1[i] * inv_scale)
+                rw = float(bw[i] * inv_scale)
+                rh = float(bh[i] * inv_scale)
+                raw_boxes.append((rx, ry, rw, rh))
+                all_boxes.append([int(round(rx)), int(round(ry)), int(round(rw)), int(round(rh))])
+                all_scores.append(float(sel_scores[i]))
+
+        if not all_boxes:
+            return []
+
+        keep = cv2.dnn.NMSBoxes(all_boxes, all_scores, float(score_threshold), float(nms_threshold))
+        if keep is None or len(keep) == 0:
+            return []
+        keep_indices = keep.flatten().tolist() if hasattr(keep, "flatten") else list(keep)
+        return [raw_boxes[i] for i in keep_indices]
+
+
 class FaceCensorEngine:
-    """Detects faces with OpenCV YuNet and applies censoring to images and videos."""
+    """Detects faces with YuNet (DirectML GPU when available, OpenCV CPU fallback)."""
 
     def __init__(self, model_path: Path | None = None):
         self.model_path = model_path or get_resource_path(os.path.join("models", MODEL_FILENAME))
@@ -306,6 +456,15 @@ class FaceCensorEngine:
         self._detector = None
         self._detector_threshold: float | None = None
         self._lock = threading.Lock()
+        self._dml_detector: _DirectMLYuNet | None = None
+        try:
+            self._dml_detector = _DirectMLYuNet(self.model_path)
+        except Exception:
+            self._dml_detector = None
+
+    @property
+    def gpu_detection_available(self) -> bool:
+        return self._dml_detector is not None
 
     def _get_detector(self, width: int, height: int, score_threshold: float) -> cv2.FaceDetectorYN:
         with self._lock:
@@ -331,34 +490,39 @@ class FaceCensorEngine:
         if h == 0 or w == 0:
             return []
 
-        scale = 1.0
-        detect_frame = frame
-        max_dim = max(w, h)
-        if config.max_detect_dim > 0 and max_dim > config.max_detect_dim:
-            scale = config.max_detect_dim / float(max_dim)
-            dw = max(1, int(round(w * scale)))
-            dh = max(1, int(round(h * scale)))
-            # Pre-subsample ultra-high-res (4K/8K) frames by stride for 10x faster downscaling
-            src = frame[::2, ::2] if max_dim >= 3000 else frame
-            detect_frame = cv2.resize(src, (dw, dh), interpolation=cv2.INTER_LINEAR)
-        else:
-            dw, dh = w, h
+        raw_faces: list[tuple[float, float, float, float]] = []
 
-        detector = self._get_detector(dw, dh, config.score_threshold)
-        _, faces = detector.detect(detect_frame)
+        # Use DirectML GPU YuNet when GPU acceleration is enabled and available
+        if config.use_gpu and self._dml_detector is not None:
+            try:
+                raw_faces = self._dml_detector.detect(frame, config.score_threshold)
+            except Exception:
+                self._dml_detector = None
+                raw_faces = []
+
+        if not (config.use_gpu and self._dml_detector is not None):
+            scale = 1.0
+            detect_frame = frame
+            max_dim = max(w, h)
+            if config.max_detect_dim > 0 and max_dim > config.max_detect_dim:
+                scale = config.max_detect_dim / float(max_dim)
+                dw = max(1, int(round(w * scale)))
+                dh = max(1, int(round(h * scale)))
+                src = frame[::2, ::2] if max_dim >= 3000 else frame
+                detect_frame = cv2.resize(src, (dw, dh), interpolation=cv2.INTER_LINEAR)
+            else:
+                dw, dh = w, h
+
+            detector = self._get_detector(dw, dh, config.score_threshold)
+            _, faces = detector.detect(detect_frame)
+            if faces is not None and len(faces) > 0:
+                inv_scale = 1.0 / scale
+                for face in faces:
+                    x, y, bw, bh = face[:4]
+                    raw_faces.append((x * inv_scale, y * inv_scale, bw * inv_scale, bh * inv_scale))
 
         boxes: list[tuple[int, int, int, int]] = []
-        if faces is None or len(faces) == 0:
-            return boxes
-
-        inv_scale = 1.0 / scale
-        for face in faces:
-            x, y, bw, bh = face[:4]
-            x *= inv_scale
-            y *= inv_scale
-            bw *= inv_scale
-            bh *= inv_scale
-
+        for x, y, bw, bh in raw_faces:
             pad_x = bw * config.padding
             pad_y = bh * config.padding
 
@@ -533,8 +697,9 @@ class FaceCensorEngine:
                         cmd += ["-map", "1:a?", "-c:a", "libopus", "-b:a", "128k"]
                     else:
                         cmd += ["-map", "1:a?", "-c:a", "aac", "-b:a", "192k"]
+                target_kbps = _estimate_video_bitrate_kbps(input_path, total_frames, fps)
                 cmd += ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]
-                cmd += _encoder_args(encoder_used)
+                cmd += _encoder_args(encoder_used, target_bitrate_kbps=target_kbps)
                 if not is_webm:
                     cmd += ["-movflags", "+faststart"]
                 cmd += ["-shortest", str(tmp_final)]

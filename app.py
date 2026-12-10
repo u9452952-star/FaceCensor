@@ -679,11 +679,16 @@ class FaceCensorApp(ctk.CTk):
             self._toggle_video_playback()
 
     def _probe_gpu_async(self) -> None:
-        gpu_label = detect_gpu_label()
-        if gpu_label:
-            text = f"Ускорение видеокартой ({gpu_label})"
+        parts: list[str] = []
+        if self.engine is not None and self.engine.gpu_detection_available:
+            parts.append("DirectML")
+        gpu_enc = detect_gpu_label()
+        if gpu_enc:
+            parts.append(gpu_enc)
+        if parts:
+            text = f"Ускорение GPU ({' + '.join(parts)})"
         else:
-            text = "Ускорение видеокартой (нет, используется CPU)"
+            text = "Ускорение GPU (не найдено, используется CPU)"
         try:
             self.after(0, lambda: self.chk_gpu.configure(text=text))
         except Exception:

@@ -2,4 +2,5 @@ opencv-python>=4.9.0
 customtkinter>=5.2.2
 Pillow>=10.0.0
 imageio-ffmpeg>=0.5.1
+onnxruntime-directml>=1.19.0
 pyinstaller>=6.6.0
